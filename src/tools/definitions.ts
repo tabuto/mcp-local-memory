@@ -4,6 +4,9 @@ import { z } from "zod";
 // We'll use Zod for validation but export standard CallToolRequest schema structures/names if needed
 // Or just export the helper objects to register tools easily.
 
+// Regole dei tag per il client (MEM-001): il server le applica comunque in normalizeTags.
+const TAGS_DESCRIPTION = "1-5 short keywords to categorize the memory, in Italian, reusing tags that already exist. Proper nouns capitalized (e.g. 'Docker', 'hp650'), concepts lowercase (e.g. 'backup', 'preferenze'). Max 3 words each, no sentences, no stop words, no trailing punctuation. The server normalizes tags and reports any it rewrote or discarded.";
+
 export const REMEMBER_FACT_TOOL: any = {
   name: "remember_fact",
   description: "Save an important fact or piece of information to long-term memory. **USE THIS TOOL FREQUENTLY AND PROACTIVELY** whenever the user shares anything worth remembering for future sessions—preferences, projects, goals, decisions, context, etc. Don't wait to be asked; if it seems important, save it immediately. **Automatically extracts entities and relations from saved facts** using the configured archivist strategy (NLP=free, LLM=~200 tokens per call).",
@@ -17,7 +20,7 @@ export const REMEMBER_FACT_TOOL: any = {
       tags: {
         type: "array",
         items: { type: "string" },
-        description: "Keywords to help categorize the memory (e.g., ['personal', 'preference'])."
+        description: TAGS_DESCRIPTION
       }
     },
     required: ["text"]
@@ -36,7 +39,7 @@ export const REMEMBER_FACTS_TOOL: any = {
           type: "object",
           properties: {
              text: { type: "string", description: "The fact to remember." },
-             tags: { type: "array", items: { type: "string" }, description: "Tags for this specific fact." }
+             tags: { type: "array", items: { type: "string" }, description: TAGS_DESCRIPTION }
           },
           required: ["text"]
         }

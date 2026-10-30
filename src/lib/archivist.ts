@@ -6,6 +6,7 @@ import { Worker } from 'worker_threads';
 import { fileURLToPath } from 'url';
 import path from 'path';
 
+import { normalizeTags } from './tags.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
@@ -133,7 +134,8 @@ export class NlpArchivist implements Archivist {
                 const existing = this.db.prepare('SELECT tags FROM memories WHERE id = ?').get(memoryId) as any;
                 let currentTags = [];
                 try { currentTags = JSON.parse(existing?.tags || '[]'); } catch (e) {}
-                const newTags = [...new Set([...currentTags, ...tags])];
+                // Stesse regole dei tag del client; quelli già presenti vengono prima e restano entro il tetto.
+                const newTags = normalizeTags(this.db, [...currentTags, ...tags]).tags;
                 this.db.prepare('UPDATE memories SET tags = ? WHERE id = ?').run(JSON.stringify(newTags), memoryId);
             } catch (err) {}
         }
@@ -604,7 +606,8 @@ export class LlmArchivist implements Archivist {
                 const existing = this.db.prepare('SELECT tags FROM memories WHERE id = ?').get(memoryId) as any;
                 let tags = [];
                 try { tags = JSON.parse(existing.tags || '[]'); } catch (e) {}
-                const newTags = [...new Set([...tags, ...names])];
+                // Stesse regole dei tag del client; quelli già presenti vengono prima e restano entro il tetto.
+                const newTags = normalizeTags(this.db, [...tags, ...names]).tags;
                 this.db.prepare('UPDATE memories SET tags = ? WHERE id = ?').run(JSON.stringify(newTags), memoryId);
              } catch (err) {}
         }

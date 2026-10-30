@@ -3,6 +3,7 @@ import { v4 as uuidv4 } from "uuid";
 import * as chrono from 'chrono-node';
 import { createHash } from "node:crypto";
 import { Archivist } from "../lib/archivist.js";
+import { describeTagChanges, normalizeTags } from "../lib/tags.js";
 import {
     MAX_REINFORCED_IMPORTANCE,
     clampImportance,
@@ -151,16 +152,18 @@ export const handleRememberFact = async (
     args: any
 ) => {
     const text = args?.text as string;
-    const tags = (args?.tags as string[]) || [];
     const id = uuidv4();
-    
+
     // 1. Insert text into DB immediately (FAST)
+    // I tag vengono normalizzati nella stessa transazione dell'inserimento (MEM-001).
     const insertTx = db.transaction(() => {
+        const normalized = normalizeTags(db, args?.tags);
         db.prepare(
             `INSERT INTO memories (id, content, tags, last_accessed, importance) VALUES (?, ?, ?, CURRENT_TIMESTAMP, 0.5)`
-        ).run(id, text, JSON.stringify(tags));
+        ).run(id, text, JSON.stringify(normalized.tags));
+        return describeTagChanges(normalized);
     });
-    insertTx();
+    const tagNote = insertTx();
 
     // Finish derived writes before acknowledging the memory. This avoids
     // orphan entities/vectors if the process exits or forget runs immediately.
@@ -169,9 +172,10 @@ export const handleRememberFact = async (
       content: [
         {
           type: "text",
-          text: warnings.length > 0
+          text: (warnings.length > 0
               ? `Remembered fact with ID: ${id}. Enrichment warning: ${warnings.join("; ")}.`
-              : `Remembered fact with ID: ${id}`,
+              : `Remembered fact with ID: ${id}`)
+              + (tagNote ? `\n${tagNote}.` : ""),
         },
       ],
     };
@@ -185,13 +189,18 @@ export const handleRememberFacts = async (
 ) => {
     const facts = (args?.facts as any[]) || [];
     // Transactionally insert all source text first.
+    // Tag normalizzati fatto per fatto: un fatto vede già la grafia dei precedenti del batch.
+    const tagNotes: string[] = [];
     const insertTx = db.transaction(() => {
         for (const f of facts) {
             const id = uuidv4();
             f.id = id; // Store for post-processing
+            const normalized = normalizeTags(db, f.tags);
             db.prepare(
                 `INSERT INTO memories (id, content, tags, last_accessed, importance) VALUES (?, ?, ?, CURRENT_TIMESTAMP, 0.5)`
-            ).run(id, f.text, JSON.stringify(f.tags || []));
+            ).run(id, f.text, JSON.stringify(normalized.tags));
+            const note = describeTagChanges(normalized);
+            if (note) tagNotes.push(`${id}: ${note}`);
         }
     });
     insertTx();
@@ -229,9 +238,10 @@ export const handleRememberFacts = async (
     return {
         content: [{
             type: "text",
-            text: warnings.length > 0
+            text: (warnings.length > 0
                 ? `Remembered ${facts.length} facts. Enrichment warnings: ${warnings.join(" | ")}`
-                : `Remembered ${facts.length} facts.`,
+                : `Remembered ${facts.length} facts.`)
+                + (tagNotes.length > 0 ? `\n${tagNotes.join("\n")}` : ""),
         }]
     };
 };
