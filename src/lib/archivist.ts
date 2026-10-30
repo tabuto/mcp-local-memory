@@ -5,8 +5,10 @@ import { v4 as uuidv4 } from 'uuid';
 import { Worker } from 'worker_threads';
 import { fileURLToPath } from 'url';
 import path from 'path';
-
 import { normalizeTags } from './tags.js';
+import { LlmConfig, extractWithLlm, filterExtraction, getLlmConfig, writeExtraction } from './llm_extraction.js';
+import { ArchivistQueueWorker, enqueueMemory } from './archivist_queue.js';
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
@@ -454,218 +456,37 @@ export class NlpArchivist implements Archivist {
 
 export class LlmArchivist implements Archivist {
   private db: Database;
-  private endpoint: string;
   private embedder?: EmbedderFn;
+  private config: LlmConfig;
 
-  constructor(db: Database, endpoint: string = 'http://localhost:11434/api/generate', embedder?: EmbedderFn) {
+  // Variante sincrona (ARCHIVIST_STRATEGY=llm): remember_fact aspetta l'estrazione.
+  // Con un LLM su CPU conviene la strategia "queue" (MEM-003).
+  constructor(db: Database, endpoint?: string, embedder?: EmbedderFn) {
     this.db = db;
-    this.endpoint = endpoint;
     this.embedder = embedder;
+    const config = getLlmConfig();
+    this.config = endpoint
+      ? { ...config, url: endpoint.replace(/\/api\/generate\/?$/, '').replace(/\/+$/, '') }
+      : config;
   }
 
   async process(text: string, memoryId?: string): Promise<void> {
-    console.error(`[LlmArchivist] Sending to LLM: "${text.substring(0, 50)}..."`);
-    // ... (Keep existing prompt logic, just update Entity Insertion part)
-    // Actually simpler to just define prompt again to avoid complex partial replace blocks
-    
-    // For brevity in this diff, I will rely on the fact that I am replacing the class. 
-    // I need to copy the prompt logic.
-    const prompt = `
-      Extract entities and relations from the text.
-      Also rate the IMPORTANCE of this memory from 0.0 (trivial) to 1.0 (vital).
-      Return JSON only:
-      {
-        "importance": 0.5,
-        "entities": [{"name": "Name", "type": "Person", "observations": ["fact1"]}],
-        "relations": [{"source": "EntityA", "target": "EntityB", "relation": "knows"}]
-      }
-      Text: "${text}"
-    `;
-
+    if (!memoryId) return;
     try {
-        const response = await fetch(this.endpoint, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                model: 'llama3', 
-                prompt: prompt,
-                stream: false,
-                format: 'json'
-            })
-        });
-
-        if (!response.ok) { console.error(`[LlmArchivist] LLM failed: ${response.statusText}`); return; }
-        const data = await response.json();
-        const json = JSON.parse(data.response); 
-        const sourceMemoryExists = () =>
-            !memoryId ||
-            Boolean(
-                this.db.prepare('SELECT 1 FROM memories WHERE id = ?')
-                    .get(memoryId),
-            );
-        if (!sourceMemoryExists()) {
-            return;
-        }
-
-        // 1. Importance
-        if (memoryId && typeof json.importance === 'number') {
-            const boundedImportance = Math.min(1, Math.max(0, json.importance));
-            try { this.db.prepare('UPDATE memories SET importance = ? WHERE id = ?').run(boundedImportance, memoryId); } catch(e){}
-        }
-
-        // 2. Entities
-        if (json.entities) {
-            for (const e of json.entities) {
-                try {
-                    // Match esatto case-insensitive (niente Levenshtein, vedi NlpArchivist)
-                    const existingBeforeEmbed = this.db.prepare(`
-                        SELECT id FROM entities
-                        WHERE name = ? COLLATE NOCASE
-                        LIMIT 1
-                    `).get(e.name) as { id: string } | undefined;
-                    let embedded: Float32Array | undefined;
-                    if (!existingBeforeEmbed && this.embedder) {
-                        try {
-                            const vec = await this.embedder(
-                                e.name + " " + e.type,
-                            );
-                            embedded = new Float32Array(vec);
-                        } catch (err) {
-                            console.warn("[LlmArchivist] Embed failed:", err);
-                        }
-                    }
-
-                    const attachEntity = this.db.transaction(() => {
-                        if (!sourceMemoryExists()) return false;
-
-                        let existing = this.db.prepare(`
-                            SELECT id, name FROM entities
-                            WHERE name = ? COLLATE NOCASE
-                            ORDER BY name = ? DESC
-                            LIMIT 1
-                        `).get(e.name, e.name) as
-                            | { id: string; name: string }
-                            | undefined;
-                        if (!existing) {
-                            const id = uuidv4();
-                            const imp = typeof json.importance === 'number'
-                                ? Math.min(1, Math.max(0, json.importance))
-                                : 0.5;
-                            this.db.prepare(`
-                                INSERT INTO entities(
-                                    id, name, type, observations, importance,
-                                    auto_generated
-                                ) VALUES (?, ?, ?, ?, ?, 1)
-                            `).run(
-                                id,
-                                e.name,
-                                e.type,
-                                JSON.stringify(e.observations || []),
-                                imp,
-                            );
-                            existing = { id, name: e.name };
-
-                            if (embedded) {
-                                try {
-                                    this.db.prepare(`
-                                        INSERT INTO vec_entities(rowid, embedding)
-                                        SELECT rowid, ? FROM entities
-                                        WHERE id = ?
-                                    `).run(
-                                        Buffer.from(embedded.buffer),
-                                        id,
-                                    );
-                                } catch (err) {
-                                    console.warn(
-                                        "[LlmArchivist] Embed insert failed:",
-                                        err,
-                                    );
-                                }
-                            }
-                        }
-                        if (memoryId && existing?.id) {
-                            this.db.prepare(`
-                                INSERT OR IGNORE INTO memory_entities(
-                                    memory_id, entity_id
-                                ) VALUES (?, ?)
-                            `).run(memoryId, existing.id);
-                        }
-                        return true;
-                    });
-                    if (!attachEntity.immediate()) return;
-                } catch (err) {
-                    console.warn("[LlmArchivist] Entity write failed:", err);
-                }
-            }
-        }
-
-        // 3. Tags
-        if (memoryId && json.entities?.length > 0) {
-             const names = json.entities.map((e: any) => e.name);
-             try {
-                const existing = this.db.prepare('SELECT tags FROM memories WHERE id = ?').get(memoryId) as any;
-                let tags = [];
-                try { tags = JSON.parse(existing.tags || '[]'); } catch (e) {}
-                // Stesse regole dei tag del client; quelli già presenti vengono prima e restano entro il tetto.
-                const newTags = normalizeTags(this.db, [...tags, ...names]).tags;
-                this.db.prepare('UPDATE memories SET tags = ? WHERE id = ?').run(JSON.stringify(newTags), memoryId);
-             } catch (err) {}
-        }
-
-        // 4. Relations
-        if (json.relations) {
-            for (const r of json.relations) {
-                try {
-                    const attachRelation = this.db.transaction(() => {
-                        if (!sourceMemoryExists()) return false;
-
-                        for (const name of [r.source, r.target]) {
-                            this.db.prepare(`
-                                INSERT OR IGNORE INTO entities(
-                                    id, name, type, observations, auto_generated
-                                ) VALUES (?, ?, 'Unknown', '[]', 1)
-                            `).run(uuidv4(), name);
-                            if (memoryId) {
-                                const entity = this.db.prepare(
-                                    'SELECT id FROM entities WHERE name = ?',
-                                ).get(name) as { id: string } | undefined;
-                                if (entity?.id) {
-                                    this.db.prepare(`
-                                        INSERT OR IGNORE INTO memory_entities(
-                                            memory_id, entity_id
-                                        ) VALUES (?, ?)
-                                    `).run(memoryId, entity.id);
-                                }
-                            }
-                        }
-
-                        this.db.prepare(`
-                            INSERT OR IGNORE INTO relations(
-                                source, target, relation, auto_generated
-                            ) VALUES (?, ?, ?, 1)
-                        `).run(r.source, r.target, r.relation);
-                        if (memoryId) {
-                            this.db.prepare(`
-                                INSERT OR IGNORE INTO memory_relations(
-                                    memory_id, source, target, relation
-                                ) VALUES (?, ?, ?, ?)
-                            `).run(
-                                memoryId,
-                                r.source,
-                                r.target,
-                                r.relation,
-                            );
-                        }
-                        return true;
-                    });
-                    if (!attachRelation.immediate()) return;
-                } catch (err) {
-                    console.warn("[LlmArchivist] Relation write failed:", err);
-                }
-            }
-        }
-
+        const raw = await extractWithLlm(this.config, text);
+        await writeExtraction(this.db, memoryId, filterExtraction(text, raw), this.embedder);
     } catch (error) { console.error("[LlmArchivist] Error:", error); }
+  }
+}
+
+// Strategia "queue" (MEM-003): accoda la memory e torna subito; il worker la elabora dopo.
+export class QueueArchivist implements Archivist {
+  constructor(private db: Database, readonly worker: ArchivistQueueWorker) {}
+
+  async process(_text: string, memoryId?: string): Promise<void> {
+    if (!memoryId) return;
+    enqueueMemory(this.db, memoryId);
+    this.worker.kick();
   }
 }
 
@@ -690,6 +511,11 @@ export const getArchivist = (db: Database, embedder?: EmbedderFn): Archivist => 
         );
     }
     if (strategies.includes('llm')) archivists.push(new LlmArchivist(db, process.env.OLLAMA_URL, embedder));
+    if (strategies.includes('queue')) {
+        const worker = new ArchivistQueueWorker(db, embedder);
+        worker.start();
+        archivists.push(new QueueArchivist(db, worker));
+    }
     
     if (archivists.length === 0) {
         return new PassiveArchivist();

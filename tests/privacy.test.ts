@@ -58,11 +58,13 @@ test("forget cancels LLM graph writes that resume after embedding", async () => 
       JSON.stringify({
         response: JSON.stringify({
           importance: 0.7,
+          // Tipi italiani e relazioni solo tra entità estratte (filtri MEM-003).
           entities: [
-            { name: "Apollo", type: "Project", observations: [] },
+            { name: "Apollo", type: "Progetto" },
+            { name: "WGSL", type: "Software" },
           ],
           relations: [
-            { source: "Apollo", target: "WGSL", relation: "uses" },
+            { source: "Apollo", target: "WGSL", relation: "usa" },
           ],
         }),
       }),

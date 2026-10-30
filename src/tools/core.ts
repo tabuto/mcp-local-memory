@@ -3,7 +3,7 @@ import { v4 as uuidv4 } from "uuid";
 import * as chrono from 'chrono-node';
 import { createHash } from "node:crypto";
 import { Archivist } from "../lib/archivist.js";
-import { describeTagChanges, getTagConfig, normalizeTags } from "../lib/tags.js";
+import { describeTagChanges, mergeTagsIntoExisting, normalizeTags } from "../lib/tags.js";
 import {
     DedupConfig,
     Duplicate,
@@ -149,30 +149,6 @@ const newFactState = (fact: any): FactState => ({
     notes: [],
     warnings: [],
 });
-
-// Doppione esatto: aggiunge alla memory esistente i tag nuovi (normalizzati),
-// senza toccare quelli che ha già e senza superare il tetto.
-const mergeTagsIntoExisting = (db: Database, existingId: string, incoming: unknown): string => {
-    const riga = db.prepare("SELECT tags FROM memories WHERE id = ?").get(existingId) as { tags: string } | undefined;
-    let attuali: string[] = [];
-    try { attuali = JSON.parse(riga?.tags || "[]"); } catch { attuali = []; }
-    const config = getTagConfig();
-    const normalized = normalizeTags(db, incoming, config);
-    const presenti = new Set(attuali.map((t) => String(t).toLocaleLowerCase("it")));
-    const nuovi = normalized.tags.filter((t) => !presenti.has(t.toLocaleLowerCase("it")));
-    const spazio = Math.max(0, config.maxTags - attuali.length);
-    const aggiunti = nuovi.slice(0, spazio);
-    for (const t of nuovi.slice(spazio)) {
-        normalized.scartati.push({ tag: t, motivo: `oltre il limite di ${config.maxTags} tag` });
-    }
-    if (aggiunti.length > 0) {
-        db.prepare("UPDATE memories SET tags = ? WHERE id = ?")
-            .run(JSON.stringify([...attuali, ...aggiunti]), existingId);
-    }
-    const note = [describeTagChanges(normalized)].filter(Boolean);
-    if (aggiunti.length > 0) note.unshift(`Tag aggiunti: ${aggiunti.join(", ")}`);
-    return note.join(". ");
-};
 
 // Fase 1 (sincrona, in transazione): controllo esatto e inserimento del testo.
 // La memory esiste nel DB prima di qualunque await, così forget può sempre annullarla.

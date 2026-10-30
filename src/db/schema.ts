@@ -434,4 +434,23 @@ export function initSchema(db: Database) {
     CREATE INDEX IF NOT EXISTS idx_tasks_conversation ON tasks(conversation_id);
     CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
   `);
+
+  // Coda dell'archivist LLM (MEM-003): le memories da elaborare in background.
+  // ON DELETE CASCADE: forget toglie la memory anche dalla coda.
+  // nightly = 1 per le rielaborazioni di massa, eseguite solo nella fascia notturna.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS archivist_queue (
+      memory_id TEXT PRIMARY KEY,
+      status TEXT NOT NULL DEFAULT 'pending'
+        CHECK(status IN ('pending', 'running', 'failed')),
+      attempts INTEGER NOT NULL DEFAULT 0,
+      next_attempt_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      last_error TEXT,
+      nightly INTEGER NOT NULL DEFAULT 0,
+      created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY(memory_id) REFERENCES memories(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_archivist_queue_next
+      ON archivist_queue(status, nightly, next_attempt_at);
+  `);
 }

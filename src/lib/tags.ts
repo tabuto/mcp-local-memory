@@ -65,7 +65,7 @@ const EDGE_PUNCTUATION = /^[\s;,.:!?–—\-_'"`«»“”‘’#*]+|[\s;,.:!?�
 const conta = (testo: string, carattere: string): number => testo.split(carattere).length - 1;
 
 // Toglie la punteggiatura ai bordi e le parentesi rimaste spaiate ai bordi ("(GitHub" → "GitHub").
-const stripEdges = (raw: string): string => {
+export const stripEdges = (raw: string): string => {
     let tag = raw.replace(/\s+/g, " ").replace(EDGE_PUNCTUATION, "");
     for (;;) {
         const prima = tag;
@@ -220,6 +220,33 @@ export const normalizeTags = (
         result.tags.push(finale);
     }
     return result;
+};
+
+export const isStopWord = (word: string): boolean => STOP_WORDS.has(chiave(word.trim()));
+
+// Aggiunge a una memory esistente i tag nuovi (normalizzati), senza toccare quelli
+// che ha già e senza superare il tetto. Usata per il doppione esatto (MEM-002) e
+// per i tag ricavati dalle entità dell'archivist (MEM-003). Restituisce la nota per il client.
+export const mergeTagsIntoExisting = (db: Database, memoryId: string, incoming: unknown): string => {
+    const riga = db.prepare("SELECT tags FROM memories WHERE id = ?").get(memoryId) as { tags: string } | undefined;
+    let attuali: string[] = [];
+    try { attuali = JSON.parse(riga?.tags || "[]"); } catch { attuali = []; }
+    const config = getTagConfig();
+    const normalized = normalizeTags(db, incoming, config);
+    const presenti = new Set(attuali.map((t) => chiave(String(t))));
+    const nuovi = normalized.tags.filter((t) => !presenti.has(chiave(t)));
+    const spazio = Math.max(0, config.maxTags - attuali.length);
+    const aggiunti = nuovi.slice(0, spazio);
+    for (const t of nuovi.slice(spazio)) {
+        normalized.scartati.push({ tag: t, motivo: `oltre il limite di ${config.maxTags} tag` });
+    }
+    if (aggiunti.length > 0) {
+        db.prepare("UPDATE memories SET tags = ? WHERE id = ?")
+            .run(JSON.stringify([...attuali, ...aggiunti]), memoryId);
+    }
+    const note = [describeTagChanges(normalized)].filter(Boolean);
+    if (aggiunti.length > 0) note.unshift(`Tag aggiunti: ${aggiunti.join(", ")}`);
+    return note.join(". ");
 };
 
 // Nota da aggiungere alla risposta del tool, vuota se non c'è nulla da segnalare.

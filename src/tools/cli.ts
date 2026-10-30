@@ -8,6 +8,8 @@ import { handleReadGraph } from './graph_reader.js';
 import * as taskHandlers from './task_handlers.js';
 import * as graphOps from './graph_ops.js';
 import * as advancedOps from './advanced_ops.js';
+import { getQueueStatus } from '../lib/archivist_queue.js';
+import { getLlmConfig } from '../lib/llm_extraction.js';
 
 export const CLI_TOOL = {
     name: "cli",
@@ -164,6 +166,8 @@ Commands:
                             Usage: init "Project Delta"
 
   forget <id>               Delete a memory.
+
+  archivist status          Show the LLM archivist queue and Ollama reachability.
 ${extensionHelp}
 Flags:
   --tags, -t      Tags
@@ -206,6 +210,26 @@ Flags:
                     startDate: args.startDate,
                     endDate: args.endDate
                 });
+            }
+
+            // Stato della coda dell'archivist LLM (MEM-003). Solo lettura.
+            case 'archivist': {
+                if ((verbs[1] || 'status') !== 'status') {
+                    return { content: [{ type: "text", text: "Usage: archivist status" }], isError: true };
+                }
+                const status = getQueueStatus(db);
+                const llm = getLlmConfig();
+                let ollama = "non raggiungibile";
+                try {
+                    const r = await fetch(`${llm.url}/api/version`, { signal: AbortSignal.timeout(3000) });
+                    if (r.ok) ollama = `raggiungibile (versione ${((await r.json()) as any).version})`;
+                } catch { /* resta "non raggiungibile" */ }
+                const righe = [
+                    `Strategia: ${process.env.ARCHIVIST_STRATEGY || 'nlp'} | modello: ${llm.model} | Ollama ${llm.url}: ${ollama}`,
+                    `Coda: ${status.pending} in attesa, ${status.pendingNightly} notturne, ${status.running} in corso, ${status.failed} fallite`,
+                    ...status.lastErrors.map((e) => `  ${e.memory_id} (tentativi ${e.attempts}): ${e.last_error}`),
+                ];
+                return { content: [{ type: "text", text: righe.join("\n") }] };
             }
 
             case 'reinforce':
