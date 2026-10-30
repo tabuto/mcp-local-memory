@@ -77,6 +77,8 @@ export const handleCLI = async (
             due: ['date'],
             k: ['clusters']
         },
+        // --force non consuma il testo che segue (remember --force "fatto").
+        boolean: ['force'],
         configuration: {
             'parse-numbers': true,
             'boolean-negation': false
@@ -118,8 +120,9 @@ syntax: <command> [arguments] [flags]
 
 Commands:
   remember <text...>        Save one or more facts. 
-                            Usage: remember "fact1" "fact2" --tags t1 t2
-  
+                            Usage: remember "fact1" "fact2" --tags t1 --tags t2
+                            --force saves even if a similar memory exists
+
   recall <query>            Search memories.
                             Usage: recall "python" --limit 5
 
@@ -182,11 +185,12 @@ Flags:
                 if (inputs.length === 0) return { content: [{ type: "text", text: "Usage: remember <text...>" }], isError: true };
                 
                 const tags = Array.isArray(args.tags) ? args.tags : (args.tags ? [args.tags] : []);
+                const force = args.force === true;
 
                 if (inputs.length === 1) {
-                    return await core.handleRememberFact(db, embedder, archivist, { text: inputs[0], tags });
+                    return await core.handleRememberFact(db, embedder, archivist, { text: inputs[0], tags, force });
                 } else {
-                    const facts = inputs.map((text: string) => ({ text, tags }));
+                    const facts = inputs.map((text: string) => ({ text, tags, force }));
                     return await core.handleRememberFacts(db, embedder, archivist, { facts });
                 }
             }

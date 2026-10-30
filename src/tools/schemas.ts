@@ -6,13 +6,16 @@ export const CliArgsSchema = z.object({
 
 export const RememberFactArgsSchema = z.object({
     text: z.string().trim().min(1).max(100_000),
-    tags: z.array(z.string().trim().min(1).max(200)).max(100).optional()
+    tags: z.array(z.string().trim().min(1).max(200)).max(100).optional(),
+    // Salta il controllo dei duplicati simili (MEM-002); quello esatto resta attivo.
+    force: z.boolean().optional()
 });
 
 export const RememberFactsArgsSchema = z.object({
     facts: z.array(z.object({
         text: z.string().trim().min(1).max(100_000),
-        tags: z.array(z.string().trim().min(1).max(200)).max(100).optional()
+        tags: z.array(z.string().trim().min(1).max(200)).max(100).optional(),
+        force: z.boolean().optional()
     })).min(1).max(1_000)
 });
 

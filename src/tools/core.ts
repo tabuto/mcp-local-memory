@@ -3,7 +3,17 @@ import { v4 as uuidv4 } from "uuid";
 import * as chrono from 'chrono-node';
 import { createHash } from "node:crypto";
 import { Archivist } from "../lib/archivist.js";
-import { describeTagChanges, normalizeTags } from "../lib/tags.js";
+import { describeTagChanges, getTagConfig, normalizeTags } from "../lib/tags.js";
+import {
+    DedupConfig,
+    Duplicate,
+    describeExact,
+    describeSimilarBlocked,
+    describeSimilarWarning,
+    findExactDuplicate,
+    findSimilarDuplicate,
+    getDedupConfig,
+} from "../lib/dedup.js";
 import {
     MAX_REINFORCED_IMPORTANCE,
     clampImportance,
@@ -114,70 +124,197 @@ const insertMemoryEmbedding = (
     return result.changes > 0;
 };
 
-const enrichMemory = async (
+const FORGOTTEN_WARNING = "enrichment cancelled because the memory was forgotten";
+
+// Stato di un fatto lungo il salvataggio (MEM-002).
+interface FactState {
+    text: string;
+    tags: unknown;
+    force: boolean;
+    id: string;
+    esito: "salvata" | "già presente" | "non salvata";
+    duplicate?: Duplicate;
+    embedding?: number[];
+    embeddingError?: string;
+    notes: string[];
+    warnings: string[];
+}
+
+const newFactState = (fact: any): FactState => ({
+    text: fact?.text as string,
+    tags: fact?.tags,
+    force: fact?.force === true,
+    id: uuidv4(),
+    esito: "salvata",
+    notes: [],
+    warnings: [],
+});
+
+// Doppione esatto: aggiunge alla memory esistente i tag nuovi (normalizzati),
+// senza toccare quelli che ha già e senza superare il tetto.
+const mergeTagsIntoExisting = (db: Database, existingId: string, incoming: unknown): string => {
+    const riga = db.prepare("SELECT tags FROM memories WHERE id = ?").get(existingId) as { tags: string } | undefined;
+    let attuali: string[] = [];
+    try { attuali = JSON.parse(riga?.tags || "[]"); } catch { attuali = []; }
+    const config = getTagConfig();
+    const normalized = normalizeTags(db, incoming, config);
+    const presenti = new Set(attuali.map((t) => String(t).toLocaleLowerCase("it")));
+    const nuovi = normalized.tags.filter((t) => !presenti.has(t.toLocaleLowerCase("it")));
+    const spazio = Math.max(0, config.maxTags - attuali.length);
+    const aggiunti = nuovi.slice(0, spazio);
+    for (const t of nuovi.slice(spazio)) {
+        normalized.scartati.push({ tag: t, motivo: `oltre il limite di ${config.maxTags} tag` });
+    }
+    if (aggiunti.length > 0) {
+        db.prepare("UPDATE memories SET tags = ? WHERE id = ?")
+            .run(JSON.stringify([...attuali, ...aggiunti]), existingId);
+    }
+    const note = [describeTagChanges(normalized)].filter(Boolean);
+    if (aggiunti.length > 0) note.unshift(`Tag aggiunti: ${aggiunti.join(", ")}`);
+    return note.join(". ");
+};
+
+// Fase 1 (sincrona, in transazione): controllo esatto e inserimento del testo.
+// La memory esiste nel DB prima di qualunque await, così forget può sempre annullarla.
+const insertOrMergeFact = (db: Database, fact: FactState, dedup: DedupConfig) => {
+    const exact = dedup.mode === "off" ? null : findExactDuplicate(db, fact.text);
+    if (exact) {
+        fact.esito = "già presente";
+        fact.duplicate = exact;
+        const note = mergeTagsIntoExisting(db, exact.id, fact.tags);
+        if (note) fact.notes.push(note);
+        return;
+    }
+    const normalized = normalizeTags(db, fact.tags);
+    db.prepare(
+        `INSERT INTO memories (id, content, tags, last_accessed, importance) VALUES (?, ?, ?, CURRENT_TIMESTAMP, 0.5)`
+    ).run(fact.id, fact.text, JSON.stringify(normalized.tags));
+    const note = describeTagChanges(normalized);
+    if (note) fact.notes.push(note);
+};
+
+// Fase 2 (asincrona): embedding calcolato una sola volta per memory.
+const computeFactEmbedding = async (embedder: Embedder, fact: FactState) => {
+    if (fact.esito !== "salvata") return;
+    try {
+        fact.embedding = await embedder.embed(fact.text);
+    } catch (error: any) {
+        fact.embeddingError = error.message;
+    }
+};
+
+// Fase 3 (sincrona): controllo semantico e scrittura del vettore senza await in mezzo,
+// così un fatto vede i vettori dei precedenti dello stesso batch.
+const checkSimilarAndStoreVector = (db: Database, fact: FactState, dedup: DedupConfig) => {
+    if (fact.esito !== "salvata") return;
+    if (!memoryStillExists(db, fact.id)) {
+        fact.warnings.push(FORGOTTEN_WARNING);
+        return;
+    }
+    if (!fact.embedding) {
+        fact.warnings.push(`embedding unavailable: ${fact.embeddingError}`);
+        if (dedup.mode !== "off" && !fact.force) {
+            fact.warnings.push("controllo dei duplicati simili non eseguito, solo quello esatto");
+        }
+        return;
+    }
+    if (dedup.mode !== "off" && !fact.force) {
+        let similar: Duplicate | null = null;
+        try {
+            similar = findSimilarDuplicate(db, fact.embedding, dedup.threshold, [fact.id]);
+        } catch (error: any) {
+            fact.warnings.push(`controllo dei duplicati simili non disponibile: ${error.message}`);
+        }
+        if (similar && dedup.mode === "block") {
+            // La riga è stata appena inserita da noi e non ha ancora vettore né grafo.
+            db.prepare("DELETE FROM memories WHERE id = ?").run(fact.id);
+            fact.esito = "non salvata";
+            fact.duplicate = similar;
+            fact.notes = [];
+            return;
+        }
+        if (similar) fact.notes.push(describeSimilarWarning(similar));
+    }
+    if (!insertMemoryEmbedding(db, fact.id, fact.embedding)) {
+        fact.warnings.push(FORGOTTEN_WARNING);
+    }
+};
+
+// Fase 4 (asincrona): archivist, solo per le memories salvate e ancora presenti.
+const runArchivist = async (db: Database, archivist: Archivist, fact: FactState) => {
+    if (fact.esito !== "salvata" || fact.warnings.includes(FORGOTTEN_WARNING)) return;
+    if (!memoryStillExists(db, fact.id)) {
+        fact.warnings.push(FORGOTTEN_WARNING);
+        return;
+    }
+    try {
+        await archivist.process(fact.text, fact.id);
+    } catch (error: any) {
+        fact.warnings.push(`archivist unavailable: ${error.message}`);
+    }
+};
+
+const embeddingConcurrency = (): number => {
+    const parsedConcurrency = Number.parseInt(
+        process.env.EMBEDDING_CONCURRENCY || "5",
+        10,
+    );
+    return Number.isFinite(parsedConcurrency)
+        ? Math.min(32, Math.max(1, parsedConcurrency))
+        : 5;
+};
+
+const inParallel = async (
+    facts: FactState[],
+    concurrency: number,
+    step: (fact: FactState) => Promise<void>,
+) => {
+    for (let i = 0; i < facts.length; i += concurrency) {
+        await Promise.all(facts.slice(i, i + concurrency).map(step));
+    }
+};
+
+// Salvataggio comune a remember_fact e remember_facts. I derivati (vettore, grafo)
+// sono completati prima della risposta: niente orfani se il processo si ferma o forget arriva subito.
+const saveFacts = async (
     db: Database,
     embedder: Embedder,
     archivist: Archivist,
-    id: string,
-    text: string,
-): Promise<string[]> => {
-    const warnings: string[] = [];
+    facts: FactState[],
+): Promise<FactState[]> => {
+    const dedup = getDedupConfig();
+    const concurrency = embeddingConcurrency();
+    db.transaction(() => {
+        for (const fact of facts) insertOrMergeFact(db, fact, dedup);
+    })();
+    await inParallel(facts, concurrency, (fact) => computeFactEmbedding(embedder, fact));
+    for (const fact of facts) checkSimilarAndStoreVector(db, fact, dedup);
+    await inParallel(facts, concurrency, (fact) => runArchivist(db, archivist, fact));
+    return facts;
+};
 
-    try {
-        const embedding = await embedder.embed(text);
-        if (!insertMemoryEmbedding(db, id, embedding)) {
-            return ["enrichment cancelled because the memory was forgotten"];
-        }
-    } catch (error: any) {
-        warnings.push(`embedding unavailable: ${error.message}`);
+const describeFact = (fact: FactState): string => {
+    if (fact.esito === "già presente" && fact.duplicate) {
+        return [describeExact(fact.duplicate), ...fact.notes].join("\n");
     }
-
-    if (!memoryStillExists(db, id)) {
-        return ["enrichment cancelled because the memory was forgotten"];
+    if (fact.esito === "non salvata" && fact.duplicate) {
+        return describeSimilarBlocked(fact.duplicate);
     }
-
-    try {
-        await archivist.process(text, id);
-    } catch (error: any) {
-        warnings.push(`archivist unavailable: ${error.message}`);
-    }
-
-    return warnings;
+    const head = fact.warnings.length > 0
+        ? `Remembered fact with ID: ${fact.id}. Enrichment warning: ${fact.warnings.join("; ")}.`
+        : `Remembered fact with ID: ${fact.id}`;
+    return [head, ...fact.notes.map((n) => `${n}.`)].join("\n");
 };
 
 export const handleRememberFact = async (
-    db: Database, 
-    embedder: Embedder, 
-    archivist: Archivist, 
+    db: Database,
+    embedder: Embedder,
+    archivist: Archivist,
     args: any
 ) => {
-    const text = args?.text as string;
-    const id = uuidv4();
-
-    // 1. Insert text into DB immediately (FAST)
-    // I tag vengono normalizzati nella stessa transazione dell'inserimento (MEM-001).
-    const insertTx = db.transaction(() => {
-        const normalized = normalizeTags(db, args?.tags);
-        db.prepare(
-            `INSERT INTO memories (id, content, tags, last_accessed, importance) VALUES (?, ?, ?, CURRENT_TIMESTAMP, 0.5)`
-        ).run(id, text, JSON.stringify(normalized.tags));
-        return describeTagChanges(normalized);
-    });
-    const tagNote = insertTx();
-
-    // Finish derived writes before acknowledging the memory. This avoids
-    // orphan entities/vectors if the process exits or forget runs immediately.
-    const warnings = await enrichMemory(db, embedder, archivist, id, text);
+    const [fact] = await saveFacts(db, embedder, archivist, [newFactState(args)]);
     return {
-      content: [
-        {
-          type: "text",
-          text: (warnings.length > 0
-              ? `Remembered fact with ID: ${id}. Enrichment warning: ${warnings.join("; ")}.`
-              : `Remembered fact with ID: ${id}`)
-              + (tagNote ? `\n${tagNote}.` : ""),
-        },
-      ],
+      content: [{ type: "text", text: describeFact(fact) }],
     };
 };
 
@@ -187,61 +324,27 @@ export const handleRememberFacts = async (
     archivist: Archivist,
     args: any
 ) => {
-    const facts = (args?.facts as any[]) || [];
-    // Transactionally insert all source text first.
-    // Tag normalizzati fatto per fatto: un fatto vede già la grafia dei precedenti del batch.
-    const tagNotes: string[] = [];
-    const insertTx = db.transaction(() => {
-        for (const f of facts) {
-            const id = uuidv4();
-            f.id = id; // Store for post-processing
-            const normalized = normalizeTags(db, f.tags);
-            db.prepare(
-                `INSERT INTO memories (id, content, tags, last_accessed, importance) VALUES (?, ?, ?, CURRENT_TIMESTAMP, 0.5)`
-            ).run(id, f.text, JSON.stringify(normalized.tags));
-            const note = describeTagChanges(normalized);
-            if (note) tagNotes.push(`${id}: ${note}`);
-        }
-    });
-    insertTx();
+    const facts = ((args?.facts as any[]) || []).map(newFactState);
+    await saveFacts(db, embedder, archivist, facts);
 
-    const parsedConcurrency = Number.parseInt(
-        process.env.EMBEDDING_CONCURRENCY || "5",
-        10,
-    );
-    const concurrency = Number.isFinite(parsedConcurrency)
-        ? Math.min(32, Math.max(1, parsedConcurrency))
-        : 5;
-    const warnings: string[] = [];
-
-    for (let i = 0; i < facts.length; i += concurrency) {
-        const batch = facts.slice(i, i + concurrency);
-        const batchWarnings = await Promise.all(
-            batch.map(async (fact) => ({
-                id: fact.id,
-                warnings: await enrichMemory(
-                    db,
-                    embedder,
-                    archivist,
-                    fact.id,
-                    fact.text,
-                ),
-            })),
-        );
-        for (const result of batchWarnings) {
-            if (result.warnings.length > 0) {
-                warnings.push(`${result.id}: ${result.warnings.join("; ")}`);
-            }
-        }
-    }
-
+    const salvate = facts.filter((f) => f.esito === "salvata").length;
+    const head = salvate === facts.length
+        ? `Remembered ${facts.length} facts.`
+        : `Remembered ${salvate} of ${facts.length} facts.`;
+    // Esito per ogni fatto, nell'ordine ricevuto, solo se c'è qualcosa da dire.
+    const righe = facts
+        .map((fact, i) => {
+            const dettaglio = fact.esito === "salvata"
+                ? [...fact.warnings, ...fact.notes].join(". ")
+                : describeFact(fact).replaceAll("\n", " ");
+            if (fact.esito === "salvata" && !dettaglio) return "";
+            return `${i + 1}. [${fact.esito}] ${fact.esito === "salvata" ? `${fact.id}: ` : ""}${dettaglio}`;
+        })
+        .filter(Boolean);
     return {
         content: [{
             type: "text",
-            text: (warnings.length > 0
-                ? `Remembered ${facts.length} facts. Enrichment warnings: ${warnings.join(" | ")}`
-                : `Remembered ${facts.length} facts.`)
-                + (tagNotes.length > 0 ? `\n${tagNotes.join("\n")}` : ""),
+            text: [head, ...righe].join("\n"),
         }]
     };
 };

@@ -7,9 +7,13 @@ import { z } from "zod";
 // Regole dei tag per il client (MEM-001): il server le applica comunque in normalizeTags.
 const TAGS_DESCRIPTION = "1-5 short keywords to categorize the memory, in Italian, reusing tags that already exist. Proper nouns capitalized (e.g. 'Docker', 'hp650'), concepts lowercase (e.g. 'backup', 'preferenze'). Max 3 words each, no sentences, no stop words, no trailing punctuation. The server normalizes tags and reports any it rewrote or discarded.";
 
+// Deduplica in scrittura (MEM-002): esiti possibili e uso di force.
+const DEDUP_DESCRIPTION = " **Duplicates are not saved**: if an active memory has the same text the reply is 'Già presente: <id>' (new tags are added to it); if an active memory is very similar the reply is 'Non salvata' with its id and text. In that case, if the new fact updates the old one, call reinforce_memory(memory_id, signal='outdated') on the old one and save again with force=true. Call recall first when unsure.";
+const FORCE_DESCRIPTION = "Save even if a very similar active memory exists (use only after marking the old one outdated, or when the facts are really distinct). Exact duplicates are never saved.";
+
 export const REMEMBER_FACT_TOOL: any = {
   name: "remember_fact",
-  description: "Save an important fact or piece of information to long-term memory. **USE THIS TOOL FREQUENTLY AND PROACTIVELY** whenever the user shares anything worth remembering for future sessions—preferences, projects, goals, decisions, context, etc. Don't wait to be asked; if it seems important, save it immediately. **Automatically extracts entities and relations from saved facts** using the configured archivist strategy (NLP=free, LLM=~200 tokens per call).",
+  description: "Save an important fact or piece of information to long-term memory. **USE THIS TOOL FREQUENTLY AND PROACTIVELY** whenever the user shares anything worth remembering for future sessions—preferences, projects, goals, decisions, context, etc. Don't wait to be asked; if it seems important, save it immediately. **Automatically extracts entities and relations from saved facts** using the configured archivist strategy (NLP=free, LLM=~200 tokens per call)." + DEDUP_DESCRIPTION,
   inputSchema: {
     type: "object",
     properties: {
@@ -21,6 +25,10 @@ export const REMEMBER_FACT_TOOL: any = {
         type: "array",
         items: { type: "string" },
         description: TAGS_DESCRIPTION
+      },
+      force: {
+        type: "boolean",
+        description: FORCE_DESCRIPTION
       }
     },
     required: ["text"]
@@ -29,7 +37,7 @@ export const REMEMBER_FACT_TOOL: any = {
 
 export const REMEMBER_FACTS_TOOL: any = {
   name: "remember_facts",
-  description: "Save multiple distinct facts at once. Use this to batch saves and reduce latency.",
+  description: "Save multiple distinct facts at once. Use this to batch saves and reduce latency. The reply reports the outcome of each fact (saved, already present, not saved because similar)." + DEDUP_DESCRIPTION,
   inputSchema: {
     type: "object",
     properties: {
@@ -39,7 +47,8 @@ export const REMEMBER_FACTS_TOOL: any = {
           type: "object",
           properties: {
              text: { type: "string", description: "The fact to remember." },
-             tags: { type: "array", items: { type: "string" }, description: TAGS_DESCRIPTION }
+             tags: { type: "array", items: { type: "string" }, description: TAGS_DESCRIPTION },
+             force: { type: "boolean", description: FORCE_DESCRIPTION }
           },
           required: ["text"]
         }
