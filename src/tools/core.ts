@@ -1,6 +1,6 @@
 import { Database } from "better-sqlite3";
 import { v4 as uuidv4 } from "uuid";
-import * as chrono from 'chrono-node';
+import { parseTemporal } from "../lib/temporal.js";
 import { createHash } from "node:crypto";
 import { Archivist } from "../lib/archivist.js";
 import { describeTagChanges, mergeTagsIntoExisting, normalizeTags } from "../lib/tags.js";
@@ -348,7 +348,7 @@ export const handleRecall = async (
     // 0. Time Tunnel Parsing (Chrono)
     try {
         if (!startDate && !endDate && query) {
-            const parsed = chrono.parse(query, new Date(), { forwardDate: false });
+            const parsed = parseTemporal(query);
             if (parsed.length > 0) {
                 const result = parsed[0];
                 if (result.start) {

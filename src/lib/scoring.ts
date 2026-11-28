@@ -245,6 +245,32 @@ const STOP_WORDS = new Set([
   "with",
 ]);
 
+export const ITALIAN_STOP_WORDS = [
+  "il", "lo", "la", "gli", "le", "un", "uno", "una",
+  "di", "da", "in", "su", "per", "con", "tra", "fra",
+  "del", "dello", "della", "dei", "degli", "delle",
+  "al", "allo", "alla", "ai", "agli", "alle",
+  "dal", "dallo", "dalla", "dai", "dagli", "dalle",
+  "nel", "nello", "nella", "nei", "negli", "nelle",
+  "sul", "sullo", "sulla", "sui", "sugli", "sulle",
+  "e", "ed", "o", "ma", "che", "chi", "cui", "non", "come", "dove", "quando",
+  "cosa", "quale", "quali", "quanto", "perché", "se", "anche",
+  "è", "sono", "era", "ho", "hai", "ha", "abbiamo", "hanno",
+  "mi", "ti", "si", "ci", "vi", "ne", "mio", "mia", "miei", "mie",
+  "tuo", "tua", "suo", "sua", "questo", "questa", "quello", "quella",
+];
+
+// MEMORY_LANGUAGE (comma-separated, e.g. "it" or "en,it") adds that language's
+// stop words to the English defaults for keyword scoring.
+if (
+  (process.env.MEMORY_LANGUAGE || "")
+    .split(",")
+    .map((l) => l.trim().toLowerCase())
+    .includes("it")
+) {
+  for (const word of ITALIAN_STOP_WORDS) STOP_WORDS.add(word);
+}
+
 const tokenize = (text: string, removeStopWords: boolean): string[] => {
   const rawTokens = text
     .toLocaleLowerCase()

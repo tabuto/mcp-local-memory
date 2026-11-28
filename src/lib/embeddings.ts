@@ -18,8 +18,14 @@ export class LocalEmbedder implements EmbeddingProvider {
     if (!this.pipe) {
       // quantized: true is the default, loads ~23MB model
       // Dynamic import to avoid sharp dependency if not used or broken
-      const { pipeline } = await import('@huggingface/transformers');
-      this.pipe = await pipeline('feature-extraction', 'Xenova/all-MiniLM-L6-v2');
+      const { pipeline, env } = await import('@huggingface/transformers');
+      // EMBEDDING_MODEL must produce 384-dim vectors (vec tables are float[384]),
+      // e.g. Xenova/paraphrase-multilingual-MiniLM-L12-v2 for non-English memories.
+      // Changing it on an existing database requires re-embedding stored memories.
+      const model = process.env.EMBEDDING_MODEL || 'Xenova/all-MiniLM-L6-v2';
+      const dtype = process.env.EMBEDDING_DTYPE; // e.g. "q8", "fp32"
+      if (process.env.EMBEDDING_CACHE_DIR) env.cacheDir = process.env.EMBEDDING_CACHE_DIR;
+      this.pipe = await pipeline('feature-extraction', model, dtype ? { dtype: dtype as any } : undefined);
     }
   }
 

@@ -1,5 +1,6 @@
 import { Database } from 'better-sqlite3';
 import nlp from 'compromise';
+import { ITALIAN_STOP_WORDS } from './scoring.js';
 // @ts-ignore
 import { v4 as uuidv4 } from 'uuid';
 import { Worker } from 'worker_threads';
@@ -355,11 +356,14 @@ export class NlpArchivist implements Archivist {
     
     // Clean & Dedupe
     const stopWords = new Set(['The', 'A', 'An', 'This', 'That', 'These', 'Those', 'In', 'On']);
+    // compromise is English-only: on Italian text it tags articles, prepositions
+    // and possessives ("della", "Mia") as entities, so drop them when language=it.
+    const localeStopWords = new Set(this.language === 'it' ? ITALIAN_STOP_WORDS : []);
     const uniqueMap = new Map();
     
     rawEntities.forEach(e => {
         const clean = e.name.replace(/[.,!?]$/, "").trim();
-        if (!stopWords.has(clean) && clean.length > 1) {
+        if (!stopWords.has(clean) && !localeStopWords.has(clean.toLowerCase()) && clean.length > 1) {
             // Priority: specific types overwrite generic 'Entity'
             if (!uniqueMap.has(clean) || (uniqueMap.get(clean).type === 'Entity' && e.type !== 'Entity')) {
                 uniqueMap.set(clean, { name: clean, type: e.type, embedding: null as Buffer | null });
