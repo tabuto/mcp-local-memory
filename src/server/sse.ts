@@ -66,6 +66,23 @@ export function startSseServer(
       const url = new URL(req.url || '/', `${protocol}://${hostHeader}`);
     const normalizedPath = url.pathname.replace(/\/+$/, '') || '/';
 
+    // Optional access log (never logs the query string, which may carry ?token=)
+    if (process.env.MCP_LOG_REQUESTS === 'true') {
+      res.on('finish', () => {
+        console.error(`[HTTP] ${req.method} ${url.pathname} -> ${res.statusCode} ua="${req.headers['user-agent'] || ''}"`);
+      });
+    }
+
+    // This server has no OAuth: answer discovery probes with 404 (not 401), so
+    // clients such as claude.ai connectors treat it as authless instead of
+    // trying an OAuth flow. Discovery URLs are derived from the origin and
+    // never carry the ?token= query parameter.
+    if (url.pathname.startsWith('/.well-known/')) {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Not found' }));
+      return;
+    }
+
     // Health check endpoint
     if (req.method === 'GET' && (normalizedPath === '/health' || normalizedPath === '/healthz')) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
