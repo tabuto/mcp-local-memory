@@ -3,6 +3,8 @@
 > **Fork ottimizzato per l'italiano** di
 > [Beledarian/mcp-local-memory](https://github.com/Beledarian/mcp-local-memory).
 > *Italian-optimized fork; the original documentation follows below.*
+>
+> 🇮🇹 **[Documentazione completa in italiano → README.it.md](README.it.md)**
 
 ## Perché questo fork
 
