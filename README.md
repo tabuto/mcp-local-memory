@@ -1,5 +1,57 @@
 # Local Memory MCP Server
 
+> **Fork ottimizzato per l'italiano** di
+> [Beledarian/mcp-local-memory](https://github.com/Beledarian/mcp-local-memory).
+> *Italian-optimized fork; the original documentation follows below.*
+
+## Perché questo fork
+
+Il progetto originale è pensato per memorie scritte in inglese: modello di
+embedding solo inglese, estrazione delle entità con `compromise` (NLP inglese),
+stop word e date relative ("last week") solo in inglese. Con memorie in
+italiano il recall perde precisione e il grafo si riempie di entità spurie
+("della", "Mia"). Questo fork lo corregge e aggiunge alcune funzioni nate
+dall'uso quotidiano.
+
+| Funzione | Cosa fa | Configurazione |
+| :--- | :--- | :--- |
+| Lingua italiana | Stop word italiane nello scoring, filtro di articoli e preposizioni dalle entità NLP | `MEMORY_LANGUAGE=it` (o `en,it`) |
+| Date in italiano | `recall` capisce "ieri", "l'altro ieri", "la settimana scorsa", "il mese scorso", "l'anno scorso" e le date del locale italiano di chrono | `MEMORY_LANGUAGE=it` |
+| Embedding multilingue | Modello di embedding configurabile, ad es. `Xenova/paraphrase-multilingual-MiniLM-L12-v2` | `EMBEDDING_MODEL`, `EMBEDDING_DTYPE`, `EMBEDDING_CACHE_DIR` |
+| Grafo più affidabile | Match esatto (case-insensitive) dei nomi entità al posto del fuzzy Levenshtein; rinomina delle entità senza errori FK ([PR upstream #11](https://github.com/Beledarian/mcp-local-memory/pull/11)) | — |
+| Deduplica | Blocca o segnala le memorie identiche o semanticamente quasi uguali a una già attiva | `MEMORY_DEDUP_MODE` (`block`/`warn`/`off`), `MEMORY_DEDUP_THRESHOLD` (default `0.95`) |
+| Tag normalizzati | Tag ripuliti e limitati in scrittura, con blocklist opzionale (`tag-blocklist.txt` accanto al DB) | `MEMORY_MAX_TAGS` (5), `MEMORY_TAG_MAX_LENGTH` (40), `MEMORY_TAG_MAX_WORDS` (3), `MEMORY_TAG_BLOCKLIST` |
+| Archivist LLM asincrono | Strategia `queue`: `remember_fact` risponde subito e l'estrazione con Ollama avviene in coda, adatta a un LLM che gira su CPU | `ARCHIVIST_STRATEGY=queue`, `ARCHIVIST_LLM_MODEL`, `ARCHIVIST_LLM_TIMEOUT_MS`, `ARCHIVIST_NIGHT_HOURS`, `ARCHIVIST_TIMEZONE` |
+| Server HTTP | Log opzionale delle richieste (mai la query string) e 404 sulle discovery OAuth, così i client come i connettori di claude.ai trattano il server come authless | `MCP_LOG_REQUESTS=true` |
+
+Configurazione consigliata per memorie in italiano:
+
+```bash
+MEMORY_LANGUAGE=it
+EMBEDDING_MODEL=Xenova/paraphrase-multilingual-MiniLM-L12-v2
+```
+
+> **Attenzione:** il modello di embedding deve produrre vettori a 384
+> dimensioni. Cambiarlo su un database esistente richiede di ricalcolare gli
+> embedding delle memorie già salvate, altrimenti il recall semantico confronta
+> vettori di modelli diversi.
+
+Installazione dal fork (il pacchetto npm `@beledarian/mcp-local-memory` resta
+quello originale, senza queste modifiche):
+
+```bash
+git clone -b it-optimization https://github.com/tabuto/mcp-local-memory.git
+cd mcp-local-memory
+npm install
+npm run build
+npm start
+```
+
+Le correzioni utili anche a chi scrive in inglese vengono proposte upstream
+come pull request separate.
+
+---
+
 A local-first MCP server that gives AI agents shared, durable memory through
 hybrid semantic search, SQLite FTS5, and a knowledge graph—without Docker or a
 required cloud service.
