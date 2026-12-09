@@ -9,6 +9,7 @@ import path from 'path';
 import { normalizeTags } from './tags.js';
 import { LlmConfig, extractWithLlm, filterExtraction, getLlmConfig, writeExtraction } from './llm_extraction.js';
 import { ArchivistQueueWorker, enqueueMemory } from './archivist_queue.js';
+import { resolveEntity } from './entity_resolution.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -144,20 +145,16 @@ export class NlpArchivist implements Archivist {
         }
 
         // 2. Entities & Embeddings
+        // Raw extracted name -> stored entity name, so relations point at what was resolved.
+        const resolvedNames = new Map<string, string>();
         for (const e of entities) {
-             const cleanName = e.name.replace(/[.,!?]$/, "").trim();
+             const cleanName = e.name.trim().replace(/[-:;.,!? ]+$/, "").trim();
              if (cleanName.length < 2) continue;
-             
-             // Check existence logic can be inside or outside, but inside transaction is safer for consistency
-             // We use a simple fuzzy check or exact match. For speed, exact match first.
-             // Note: Levenshtein is expensive, so maybe skip allowed duplicates or rely on exact for now?
-             // Let's stick to the previous logic but optimized:
+
              try {
-                // Solo match esatto (case-insensitive): il fallback fuzzy collegava
-                // le memories a entità sbagliate ("GCP" -> "Gap", "Tex" -> "Team").
-                let existing = this.db.prepare(
-                    'SELECT id FROM entities WHERE name = ? COLLATE NOCASE ORDER BY name = ? DESC LIMIT 1'
-                ).get(cleanName, cleanName) as any;
+                // See entity_resolution.ts (no raw Levenshtein: it linked "GCP" -> "Gap").
+                let existing: { id: string; name: string } | undefined =
+                    resolveEntity(this.db, cleanName, { type: e.type, heuristics: true });
 
                 if (!existing) {
                     const id = uuidv4();
@@ -167,15 +164,14 @@ export class NlpArchivist implements Archivist {
                             'UPDATE entities SET auto_generated = 1 WHERE id = ?'
                         ).run(id);
                     } catch {}
-                    existing = { id };
-                    // Embeddings must be handled OUTSIDE the blocking transaction if they are async/slow?
-                    // Actually, better-sqlite3 transactions are synchronous. We can't await inside.
-                    // So we must gather IDs here and return them for embedding? 
-                    // OR: We store the embedding *data* passed in.
+                    existing = { id, name: cleanName };
+                    // better-sqlite3 transactions are synchronous, so embeddings are
+                    // computed before the transaction and only stored here.
                     if (e.embedding) {
                         this.db.prepare('INSERT INTO vec_entities (rowid, embedding) VALUES ((SELECT rowid FROM entities WHERE id = ?), ?)').run(id, e.embedding);
                     }
                 }
+                resolvedNames.set(e.name, existing.name);
                 if (memoryId && existing?.id) {
                     try {
                         this.db.prepare(`
@@ -185,12 +181,17 @@ export class NlpArchivist implements Archivist {
                     } catch {}
                 }
              } catch (err: any) {
-                 if (err.code !== 'SQLITE_CONSTRAINT_UNIQUE') console.error("[NlpArchivist] Entity Error:", err.message);
+                 if (err.code === 'SQLITE_CONSTRAINT_UNIQUE') resolvedNames.set(e.name, cleanName);
+                 else console.error("[NlpArchivist] Entity Error:", err.message);
              }
         }
 
-        // 3. Relations
-        for (const r of relations) {
+        // 3. Relations (only between entities that exist; never self-relations)
+        for (const raw of relations) {
+            const source = resolvedNames.get(raw.source);
+            const target = resolvedNames.get(raw.target);
+            if (!source || !target || source === target) continue;
+            const r = { source, target, relation: raw.relation };
             try {
                 const existing = this.db.prepare(`
                     SELECT 1 FROM relations

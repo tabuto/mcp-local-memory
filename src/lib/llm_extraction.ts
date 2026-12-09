@@ -1,6 +1,7 @@
 import { Database } from "better-sqlite3";
 import { v4 as uuidv4 } from "uuid";
 import { isStopWord, mergeTagsIntoExisting, stripEdges } from "./tags.js";
+import { normalizeEntityName, resolveEntity } from "./entity_resolution.js";
 
 // Estrazione di entità e relazioni con un LLM locale via Ollama (MEM-003).
 // Prompt, schema e parametri sono quelli validati nella fase A
@@ -194,16 +195,14 @@ export const writeExtraction = async (
     embedder?: EmbedderFn,
     options: { addTags?: boolean } = {},
 ): Promise<WriteResult> => {
-    const findEntity = db.prepare(`
-        SELECT id, name FROM entities
-        WHERE name = ? COLLATE NOCASE
-        ORDER BY name = ? DESC
-        LIMIT 1
-    `);
+    // Stessa risoluzione delle entità dell'archivist NLP upstream (entity_resolution.ts):
+    // nome esatto/normalizzato/alias, poi desinenze e typo ristretto.
+    const findEntity = (e: ExtractedEntity) =>
+        resolveEntity(db, normalizeEntityName(e.name), { type: e.type, heuristics: true });
     const vettori = new Map<string, Float32Array>();
     if (embedder) {
         for (const e of extraction.entities) {
-            if (findEntity.get(e.name, e.name)) continue;
+            if (findEntity(e)) continue;
             try {
                 vettori.set(e.name, new Float32Array(await embedder(`${e.name} ${e.type}`)));
             } catch (error) {
@@ -219,13 +218,14 @@ export const writeExtraction = async (
         // Nome canonico (quello già nel grafo, se esiste) per ogni entità estratta.
         const canonico = new Map<string, string>();
         for (const e of extraction.entities) {
-            let existing = findEntity.get(e.name, e.name) as { id: string; name: string } | undefined;
+            const name = normalizeEntityName(e.name);
+            let existing: { id: string; name: string } | undefined = findEntity(e);
             if (!existing) {
                 const id = uuidv4();
                 db.prepare(`
                     INSERT INTO entities(id, name, type, observations, importance, auto_generated)
                     VALUES (?, ?, ?, '[]', 0.5, 1)
-                `).run(id, e.name, e.type);
+                `).run(id, name, e.type);
                 const vec = vettori.get(e.name);
                 if (vec) {
                     try {
@@ -237,7 +237,7 @@ export const writeExtraction = async (
                         console.warn("[archivist] vettore dell'entità non salvato:", error);
                     }
                 }
-                existing = { id, name: e.name };
+                existing = { id, name };
             }
             canonico.set(chiave(e.name), existing.name);
             db.prepare(`
@@ -248,7 +248,7 @@ export const writeExtraction = async (
         for (const r of extraction.relations) {
             const source = canonico.get(chiave(r.source));
             const target = canonico.get(chiave(r.target));
-            if (!source || !target) continue;
+            if (!source || !target || source === target) continue; // niente auto-relazioni
             db.prepare(`
                 INSERT OR IGNORE INTO relations(source, target, relation, auto_generated)
                 VALUES (?, ?, ?, 1)

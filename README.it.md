@@ -25,8 +25,8 @@ dall'uso quotidiano.
 | :--- | :--- | :--- |
 | Lingua italiana | Stop word italiane nello scoring, filtro di articoli e preposizioni dalle entità NLP | `MEMORY_LANGUAGE=it` (o `en,it`) |
 | Date in italiano | `recall` capisce "ieri", "l'altro ieri", "la settimana scorsa", "il mese scorso", "l'anno scorso" e le date del locale italiano di chrono | `MEMORY_LANGUAGE=it` |
-| Embedding multilingue | Modello di embedding configurabile, ad es. `Xenova/paraphrase-multilingual-MiniLM-L12-v2` | `EMBEDDING_MODEL`, `EMBEDDING_DTYPE`, `EMBEDDING_CACHE_DIR` |
-| Grafo più affidabile | Match esatto (case-insensitive) dei nomi entità al posto del fuzzy Levenshtein; rinomina delle entità senza errori FK ([PR upstream #11](https://github.com/Beledarian/mcp-local-memory/pull/11)) | — |
+| Embedding multilingue | Modello di embedding configurabile (ad es. `Xenova/paraphrase-multilingual-MiniLM-L12-v2`), avviso se il modello cambia, `npm run reembed` per ricalcolare i vettori. Contribuito upstream ([PR #13](https://github.com/Beledarian/mcp-local-memory/pull/13)) | `EMBEDDING_MODEL`, `EMBEDDING_DTYPE`, `EMBEDDING_CACHE_DIR` |
+| Grafo più affidabile | Niente più fusioni sbagliate tra entità (`AWS`→`Age`) e rinomina senza errori FK. Contribuito upstream ([PR #11](https://github.com/Beledarian/mcp-local-memory/pull/11)); dalla 2.2 upstream usa anche alias e regole sulle desinenze, applicate qui anche all'archivist LLM in coda | — |
 | Deduplica | Blocca o segnala le memorie identiche o semanticamente quasi uguali a una già attiva | `MEMORY_DEDUP_MODE` (`block`/`warn`/`off`), `MEMORY_DEDUP_THRESHOLD` (default `0.95`) |
 | Tag normalizzati | Tag ripuliti e limitati in scrittura, con blocklist opzionale (`tag-blocklist.txt` accanto al DB) | `MEMORY_MAX_TAGS` (5), `MEMORY_TAG_MAX_LENGTH` (40), `MEMORY_TAG_MAX_WORDS` (3), `MEMORY_TAG_BLOCKLIST` |
 | Archivist LLM asincrono | Strategia `queue`: `remember_fact` risponde subito e l'estrazione con Ollama avviene in coda, adatta a un LLM che gira su CPU | `ARCHIVIST_STRATEGY=queue`, `ARCHIVIST_LLM_MODEL`, `ARCHIVIST_LLM_TIMEOUT_MS`, `ARCHIVIST_NIGHT_HOURS`, `ARCHIVIST_TIMEZONE` |
@@ -37,12 +37,16 @@ Configurazione consigliata per memorie in italiano:
 ```bash
 MEMORY_LANGUAGE=it
 EMBEDDING_MODEL=Xenova/paraphrase-multilingual-MiniLM-L12-v2
+# soglia tarata sul modello inglese: col multilingue 0.75 scarta risposte giuste
+MEMORY_SEMANTIC_ONLY_MIN_RELEVANCE=0.65
 ```
 
 > **Attenzione:** il modello di embedding deve produrre vettori a 384
-> dimensioni. Cambiarlo su un database esistente richiede di ricalcolare gli
-> embedding delle memorie già salvate, altrimenti il recall semantico confronta
-> vettori di modelli diversi.
+> dimensioni. Se lo cambi su un database esistente, il server lo segnala
+> all'avvio: ferma il server e ricalcola i vettori con
+> `npm run reembed -- --db <memory.db>` (anteprima), poi aggiungi
+> `--apply --backup <nuovo-file.db>`. Vedi
+> [Changing the embedding model](docs/extended-guide.md#changing-the-embedding-model).
 
 Le correzioni utili anche a chi scrive in inglese vengono proposte upstream
 come pull request separate.

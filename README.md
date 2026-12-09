@@ -19,8 +19,8 @@ dall'uso quotidiano.
 | :--- | :--- | :--- |
 | Lingua italiana | Stop word italiane nello scoring, filtro di articoli e preposizioni dalle entità NLP | `MEMORY_LANGUAGE=it` (o `en,it`) |
 | Date in italiano | `recall` capisce "ieri", "l'altro ieri", "la settimana scorsa", "il mese scorso", "l'anno scorso" e le date del locale italiano di chrono | `MEMORY_LANGUAGE=it` |
-| Embedding multilingue | Modello di embedding configurabile, ad es. `Xenova/paraphrase-multilingual-MiniLM-L12-v2` | `EMBEDDING_MODEL`, `EMBEDDING_DTYPE`, `EMBEDDING_CACHE_DIR` |
-| Grafo più affidabile | Match esatto (case-insensitive) dei nomi entità al posto del fuzzy Levenshtein; rinomina delle entità senza errori FK ([PR upstream #11](https://github.com/Beledarian/mcp-local-memory/pull/11)) | — |
+| Embedding multilingue | Modello di embedding configurabile (ad es. `Xenova/paraphrase-multilingual-MiniLM-L12-v2`), avviso se il modello cambia, `npm run reembed` per ricalcolare i vettori. Contribuito upstream ([PR #13](https://github.com/Beledarian/mcp-local-memory/pull/13)) | `EMBEDDING_MODEL`, `EMBEDDING_DTYPE`, `EMBEDDING_CACHE_DIR` |
+| Grafo più affidabile | Niente più fusioni sbagliate tra entità (`AWS`→`Age`) e rinomina senza errori FK. Contribuito upstream ([PR #11](https://github.com/Beledarian/mcp-local-memory/pull/11)); dalla 2.2 upstream usa anche alias e regole sulle desinenze, applicate qui anche all'archivist LLM in coda | — |
 | Deduplica | Blocca o segnala le memorie identiche o semanticamente quasi uguali a una già attiva | `MEMORY_DEDUP_MODE` (`block`/`warn`/`off`), `MEMORY_DEDUP_THRESHOLD` (default `0.95`) |
 | Tag normalizzati | Tag ripuliti e limitati in scrittura, con blocklist opzionale (`tag-blocklist.txt` accanto al DB) | `MEMORY_MAX_TAGS` (5), `MEMORY_TAG_MAX_LENGTH` (40), `MEMORY_TAG_MAX_WORDS` (3), `MEMORY_TAG_BLOCKLIST` |
 | Archivist LLM asincrono | Strategia `queue`: `remember_fact` risponde subito e l'estrazione con Ollama avviene in coda, adatta a un LLM che gira su CPU | `ARCHIVIST_STRATEGY=queue`, `ARCHIVIST_LLM_MODEL`, `ARCHIVIST_LLM_TIMEOUT_MS`, `ARCHIVIST_NIGHT_HOURS`, `ARCHIVIST_TIMEZONE` |
@@ -31,12 +31,16 @@ Configurazione consigliata per memorie in italiano:
 ```bash
 MEMORY_LANGUAGE=it
 EMBEDDING_MODEL=Xenova/paraphrase-multilingual-MiniLM-L12-v2
+# soglia tarata sul modello inglese: col multilingue 0.75 scarta risposte giuste
+MEMORY_SEMANTIC_ONLY_MIN_RELEVANCE=0.65
 ```
 
 > **Attenzione:** il modello di embedding deve produrre vettori a 384
-> dimensioni. Cambiarlo su un database esistente richiede di ricalcolare gli
-> embedding delle memorie già salvate, altrimenti il recall semantico confronta
-> vettori di modelli diversi.
+> dimensioni. Se lo cambi su un database esistente, il server lo segnala
+> all'avvio: ferma il server e ricalcola i vettori con
+> `npm run reembed -- --db <memory.db>` (anteprima), poi aggiungi
+> `--apply --backup <nuovo-file.db>`. Vedi
+> [Changing the embedding model](docs/extended-guide.md#changing-the-embedding-model).
 
 Installazione dal fork (il pacchetto npm `@beledarian/mcp-local-memory` resta
 quello originale, senza queste modifiche):
@@ -65,8 +69,9 @@ required cloud service.
 - **Shared across agents:** one SQLite database can serve Codex, Claude,
   desktop clients, IDE integrations, and custom MCP clients.
 - **Hybrid recall:** when `sqlite-vec` is available, local
-  `all-MiniLM-L6-v2` embeddings and FTS5 keyword evidence are merged. FTS
-  remains available as the explicit fallback.
+  embeddings (`all-MiniLM-L6-v2` by default, or a multilingual model via
+  `EMBEDDING_MODEL`) and FTS5 keyword evidence are merged. FTS remains
+  available as the explicit fallback.
 - **Temporal recall:** search natural-language periods such as `last week` or
   `in 2025`, or pass an explicit ISO `startDate` and `endDate`.
 - **Adaptive ranking:** relevance, time-decayed importance, tags, and bounded
@@ -174,8 +179,10 @@ Configure your remote MCP client (`mcp_config.json`):
 | `MEMORY_MIN_RELEVANCE` | `0.55` | Minimum relevance required before a candidate can be returned. |
 | `MEMORY_RECALL_FAMILIARITY_MAX_BOOST` | `0.03` | Maximum temporary familiarity contribution; `0` disables future recording and scoring but does not purge existing rows. |
 | `MEMORY_RECALL_FAMILIARITY_WINDOW_DAYS` | `30` | Recent exposure window. |
+| `ENTITY_FUZZY_MATCH` | `1` | Typo matching for automatically extracted entity names (see [entity matching](#entity-matching)); `0` disables it. |
 | `USE_WORKER` | `false` | Run archivist processing in a worker while retaining durable acknowledgement. |
 | `EXTENSIONS_PATH` | unset | Directory containing opt-in JavaScript extensions. |
+| `EMBEDDING_MODEL` | `Xenova/all-MiniLM-L6-v2` | Local embedding model; must produce 384-dimensional vectors. See [Changing the embedding model](docs/extended-guide.md#changing-the-embedding-model). |
 
 All scoring, context, archivist, task, and extension variables are documented
 in the [configuration reference](docs/extended-guide.md#configuration).
@@ -222,11 +229,42 @@ Free-form memories and structured knowledge complement each other:
   configured Ollama endpoint, or `passive` for manual graph maintenance.
 - **Graph exploration** can return an overview or a centered one- or two-hop
   neighborhood with entity observations, relations, and related memories.
-- **Graph maintenance** supports renaming or deleting entities, removing exact
-  observations, and deleting individual relations. Entity renames update
-  connected relations.
+- **Graph maintenance** supports renaming, merging, or deleting entities,
+  managing aliases, removing exact observations, and deleting individual
+  relations. Entity renames update connected relations.
 - **Clustering** groups semantically related memories and entities into topic
   overviews when embeddings are available.
+
+### Entity matching
+
+When a name is mentioned again, it is matched to an existing entity in this
+order (first hit wins):
+
+1. **Exact name.**
+2. **Normalized name**: case-insensitive, trailing `- : ; . , ! ?` ignored
+   (`credential-` = `credential`, `Yahoo` = `Yahoo!`). Names are stored as given.
+3. **Alias**: names recorded by a rename or merge, or added with `add_aliases`
+   (`k8s` → `Kubernetes`). Your own decisions win over the rules below.
+4. **Ending rule** *(automatic extraction only)*: names that differ by one
+   ending `'s ’s ' s es en n` (Kepler = Keplers = Kepler's, Klausur = Klausuren).
+   The base needs 4+ letters; acronyms only take a lowercase `s` (API = APIs,
+   but HTTP ≠ HTTPS). Types must be compatible (`Unknown`, `Concept` and
+   `Entity` count as generic); `n`/`en` need equal types.
+5. **Fuzzy rule** *(automatic extraction only; `ENTITY_FUZZY_MATCH=0` disables
+   it)*: single-word names of the same type (never `Person`) that share their
+   first three letters; 1 edit allowed from 7 letters, 2 edits from 11
+   (Postgres = Postgras).
+
+Manual `create_entity` and `create_relation` only use rules 1–3, so they never
+merge on a guess. If a merge is wrong or missing, fix it with `update_entity`:
+
+- `new_name` renames and keeps the old name as an alias;
+- `new_name` + `merge: true` merges into an existing entity (observations,
+  relations and memory links move over; the old name becomes an alias);
+- `add_aliases` / `remove_aliases` manage alternative names.
+
+The rules apply to new mentions only; existing duplicates stay until merged.
+Case-insensitive matching folds ASCII letters only (`Über` ≠ `über`).
 
 Use `recall` for ranked free-form retrieval and `read_graph` when connections
 between named concepts matter. They are complementary views of the same local

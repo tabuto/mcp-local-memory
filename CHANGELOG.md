@@ -4,6 +4,50 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Configurable embedding model: `EMBEDDING_MODEL` (any 384-dimensional
+  `transformers.js` model, e.g. `Xenova/paraphrase-multilingual-MiniLM-L12-v2`
+  for non-English memories), `EMBEDDING_DTYPE` and `EMBEDDING_CACHE_DIR`.
+  Defaults are unchanged.
+- A model with the wrong vector size fails with an explicit error.
+- New additive `embedding_metadata` table records which model produced the
+  stored vectors; the server warns at startup when `EMBEDDING_MODEL` differs.
+- `npm run reembed`: dry-run by default, `--apply` requires a new backup path;
+  recomputes all memory and entity vectors and swaps them in one transaction.
+  See [Changing the embedding model](docs/extended-guide.md#changing-the-embedding-model).
+
+## [2.2.0] - 2026-12-02
+
+### Added
+
+- Entity aliases: `update_entity` keeps the old name as an alias on rename, accepts
+  `merge: true` to merge an entity into an existing one (observations, relations,
+  memory links and aliases move over), and `add_aliases` / `remove_aliases` for
+  names no rule can catch (`k8s` → `Kubernetes`). New additive `entity_aliases` table.
+- Rule-based entity matching for automatic extraction: normalized names (case,
+  trailing punctuation), an ending rule for possessive, genitive and plural forms
+  (`Kepler's`, `Keplers`, `Klausuren`), and a restricted typo rule for long
+  single-word names of the same type (`ENTITY_FUZZY_MATCH=0` disables it).
+  See [Entity matching](README.md#entity-matching).
+
+### Fixed
+
+- Entity matching no longer merges unrelated short names (`AWS` → `Age`,
+  `GCP` → `Gap`); replaces the unrestricted Levenshtein ≤ 2 match (PR #11 by @tabuto).
+- Renaming an entity whose relations are linked to memories no longer fails with
+  `FOREIGN KEY constraint failed` (PR #11 by @tabuto).
+- `create_relation` and both archivists link relations to the matched entity
+  instead of creating case or variant duplicates, and skip self-relations.
+- The worker database connection now enforces foreign keys.
+
+### Changed
+
+- Normalized entity lookups use an expression index (`idx_entities_name_norm`)
+  instead of scanning all entities.
+
 ## [2.1.1] - 2026-09-14
 
 ### Fixed
@@ -151,6 +195,7 @@ All notable changes to this project are documented here. The format is based on
   `--apply --backup <new-path>` arguments.
 - WSL users should place scoring variables inside the Linux command environment;
   Windows-side MCP environment entries may not reach the Linux process.
+[2.2.0]: https://github.com/Beledarian/mcp-local-memory/compare/v2.1.1...v2.2.0
 [2.1.1]: https://github.com/Beledarian/mcp-local-memory/compare/v2.1.0...v2.1.1
 [2.1.0]: https://github.com/Beledarian/mcp-local-memory/compare/v2.0.1...v2.1.0
 [2.0.1]: https://github.com/Beledarian/mcp-local-memory/compare/v2.0.0...v2.0.1

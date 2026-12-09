@@ -1,4 +1,6 @@
 import { Database } from 'better-sqlite3';
+import { NORM_INDEX_SQL } from '../lib/entity_resolution.js';
+import { ensureEmbeddingMetadataTable } from '../lib/embedding_metadata.js';
 
 export function initSchema(db: Database) {
   db.pragma('foreign_keys = ON');
@@ -168,7 +170,9 @@ export function initSchema(db: Database) {
   }
 
   // Create vector table (Memory Embeddings)
-  // Note: dimension is hardcoded to 384 (all-MiniLM-L6-v2) 
+  // Note: dimension is fixed to 384 (EMBEDDING_DIMENSIONS); EMBEDDING_MODEL must match it.
+  // embedding_metadata records which model produced the stored vectors.
+  ensureEmbeddingMetadataTable(db);
   try {
     db.exec(`
       CREATE VIRTUAL TABLE IF NOT EXISTS vec_items USING vec0(
@@ -380,6 +384,18 @@ export function initSchema(db: Database) {
     CREATE INDEX IF NOT EXISTS idx_memory_relations_relation
       ON memory_relations(source, target, relation);
   `);
+
+  // Entity aliases + normalized-name index (additive, idempotent). See entity_resolution.ts.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS entity_aliases (
+      alias TEXT NOT NULL PRIMARY KEY COLLATE NOCASE,
+      entity_id TEXT NOT NULL,
+      FOREIGN KEY(entity_id) REFERENCES entities(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_entity_aliases_entity
+      ON entity_aliases(entity_id);
+  `);
+  db.exec(NORM_INDEX_SQL);
 
   // Migration: Move JSON observations to new table if needed
   try {
